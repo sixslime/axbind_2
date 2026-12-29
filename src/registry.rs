@@ -83,24 +83,28 @@ impl<'st> RegistryItem for BindMap<'st> {
         }
         let bind_table = extract_value!(Table, self.handle.get("map"))?;
         self.bindings = RefMapping::with_capacity(bind_table.table.len());
-        for (key, bind_handle) in bind_table {
-            match key.as_str() {
-                "@INCLUDE" => unsafe {
-                    for included_map_name in extract_array_strings(bind_handle.into())? {
-                        for (inc_key, inc_val) in &registry.verify_get(included_map_name)?
-                            .with_context(|| format!("No map with name '{}' could be found.", included_map_name))?.bindings {
-                            //I c a n n o t, be bothered.
-                            let inc_key_ptr: *const String = *inc_key;
-                            let inc_val_ptr: *const String = *inc_val;
-                            self.bindings.insert(inc_key_ptr.as_ref().unwrap(), inc_val_ptr.as_ref().unwrap());
-                        }
+
+        if bind_table.table.contains_key("@INCLUDE") {
+            unsafe {
+                for included_map_name in extract_array_strings(bind_table.get("@INCLUDE"))? {
+                    for (inc_key, inc_val) in &registry.verify_get(included_map_name)?
+                        .with_context(|| format!("No map with name '{}' could be found.", included_map_name))?.bindings {
+                        //I c a n n o t, be bothered.
+                        let inc_key_ptr: *const String = *inc_key;
+                        let inc_val_ptr: *const String = *inc_val;
+                        self.bindings.insert(inc_key_ptr.as_ref().unwrap(), inc_val_ptr.as_ref().unwrap());
                     }
                 }
-                _ => {
-                    self.bindings
-                        .insert(key, extract_value!(String, bind_handle)?);
-                }
             }
+        }
+
+        for (key, bind_handle) in bind_table {
+            if key == "@INCLUDE" {
+                continue;
+            }
+
+            self.bindings
+                .insert(key, extract_value!(String, bind_handle)?);
         }
         Ok(self)
     }
@@ -158,5 +162,50 @@ impl BindFunction<'_> {
         .to_owned();
         //eprintln!(" GOT >> :: {}", o);
         Ok(o)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BindMap, Registry};
+    use crate::TableHandle;
+
+    #[test]
+    fn direct_bindings_override_included_bindings_regardless_of_key_order() {
+        let included: toml::Table = "axbind_map = 'included'\n\
+            [map]\n\
+            1dup = 'included'\n\
+            zdup = 'included'\n\
+            only_included = 'included'\n"
+            .parse()
+            .unwrap();
+        let including: toml::Table = "axbind_map = 'including'\n\
+            [map]\n\
+            '@INCLUDE' = ['included']\n\
+            1dup = 'direct'\n\
+            zdup = 'direct'\n"
+            .parse()
+            .unwrap();
+
+        let handles = vec![
+            TableHandle::new_root(&included, "included.toml".to_owned()),
+            TableHandle::new_root(&including, "including.toml".to_owned()),
+        ];
+        let mut registry = Registry::<BindMap>::from_handles(handles);
+        let bindings = &registry
+            .verify_get("including")
+            .expect("verify including map")
+            .expect("including map is registered")
+            .bindings;
+
+        assert!(bindings
+            .iter()
+            .any(|(key, value)| key.as_str() == "1dup" && value.as_str() == "direct"));
+        assert!(bindings
+            .iter()
+            .any(|(key, value)| key.as_str() == "zdup" && value.as_str() == "direct"));
+        assert!(bindings.iter().any(|(key, value)| {
+            key.as_str() == "only_included" && value.as_str() == "included"
+        }));
     }
 }
